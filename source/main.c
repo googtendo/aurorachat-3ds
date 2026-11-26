@@ -9,7 +9,7 @@
 #include <curl/curl.h>
 #include <time.h>
 
-#define SERVER_URL ""
+#define SERVER_URL "144.217.26.87"
 #define SOCKET_PORT "7070"
 
 
@@ -19,8 +19,6 @@ void show_error(const char* errtext) {
     errorText(&err, errtext);
     errorDisp(&err);
 }
-
-
 
 // Image loading
 #define STB_IMAGE_IMPLEMENTATION
@@ -621,18 +619,6 @@ int main(int argc, char* argv[])
                 errcde = 0;
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
             }
 
             line_start = newline_pos + 1;
@@ -1143,10 +1129,6 @@ int main(int argc, char* argv[])
             }
         }
 
-
-
-
-
         if (scene == 8) {
             C2D_SceneBegin(top);
 
@@ -1246,16 +1228,6 @@ int main(int argc, char* argv[])
                 scene = 8;
             }
         }
-
-
-
-
-
-
-
-
-
-
 
         if (motdFrameCounter >= 3600) {
             send(sock, "motd|\n", strlen("motd|\n"), flags);
