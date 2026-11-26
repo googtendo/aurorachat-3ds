@@ -8,6 +8,7 @@
 #include <citro2d.h>
 #include <curl/curl.h>
 #include <time.h>
+#include "exclusiveMode.h"
 
 #define SERVER_URL "144.217.26.87"
 #define SOCKET_PORT "7070"
@@ -410,6 +411,7 @@ int main(int argc, char* argv[])
     if (socInit(soc_buffer, 0x100000) != 0) {
         show_error("socInit failed.");
     }
+    exclusiveModeEnter();
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
@@ -1244,6 +1246,7 @@ int main(int argc, char* argv[])
         C3D_FrameEnd(0);
 	}
 
+	exclusiveModeExit();
 	gfxExit();
     fsExit();
     if (sock >= 0)
