@@ -9,9 +9,19 @@
 #include <curl/curl.h>
 #include <time.h>
 #include "exclusiveMode.h"
+#include <3ds/services/httpc.h>
+#include <dirent.h>
 
-#define SERVER_URL "144.217.26.87"
-#define SOCKET_PORT "7070"
+#ifndef DEFAULT_IP
+#define DEFAULT_IP "192.168.0.6"
+#endif
+
+#ifndef DEFAULT_PORT
+#define DEFAULT_PORT "7070"
+#endif
+
+char serverIP[16] = DEFAULT_IP;
+char serverPort[6] = DEFAULT_PORT;
 
 
 void show_error(const char* errtext) {
@@ -83,32 +93,47 @@ C2D_Image load_png(const char *path, bool valid) {
         goto skip;
     }
 
-    u32 px_count = width * height;
-    
+    int image_width = width;
+    int image_height = height;
+
+    float scale = 1.0f;
+
+    if (image_width > 375)
+        scale = 375.0f / image_width;
+
+    if (image_height * scale > 750)
+        scale = 750.0f / image_height;
+
+    image_width = (int)(width * scale);
+    image_height = (int)(height * scale);
+
+    if (image_width < 1) image_width = 1;
+    if (image_height < 1) image_height = 1;
+
     C3D_Tex *tex = (C3D_Tex *)malloc(sizeof(C3D_Tex));
     Tex3DS_SubTexture *subtex = (Tex3DS_SubTexture *)malloc(sizeof(Tex3DS_SubTexture));
 
-    u32 tex_width = clamp(next_pow2(width), 64, 1024);
-    u32 tex_height = clamp(next_pow2(height), 64, 1024);
+    u32 tex_width = clamp(next_pow2(image_width), 64, 1024);
+    u32 tex_height = clamp(next_pow2(image_height), 64, 1024);
 
     C3D_TexInit(tex, tex_width, tex_height, GPU_RGBA8);
     C3D_TexSetFilter(tex, GPU_LINEAR, GPU_NEAREST);
 
-    subtex->width = width;
-    subtex->height = height;
+    subtex->width = image_width;
+    subtex->height = image_height;
     subtex->left = 0.0f;
     subtex->top = 1.0f;
-    subtex->right = (float)width / (float)tex_width;
-    subtex->bottom = 1.0f - ((float)height / (float)tex_height);
+    subtex->right = (float)image_width / (float)tex_width;
+    subtex->bottom = 1.0f - ((float)image_height / (float)tex_height);
 
-    memset(tex->data, 0, px_count * 4);
-    for (u32 i = 0; i < height; i++) {
-        for (u32 j = 0; j < width; j++) {
-            u32 src_idx = i * width + j;
+    memset(tex->data, 0, tex_width * tex_height * 4);
+    for (u32 i = 0; i < image_height; i++) {
+        for (u32 j = 0; j < image_width; j++) {
+            u32 src_x = j * width / image_width;
+            u32 src_y = i * height / image_height;
+            u32 src_idx = src_y * width + src_x;
             u32 abgr_px = rgba_to_abgr(rgba_raw[src_idx]);
-
-            u32 dst_offset = ((((j >> 3) * (tex_width >> 3) + (i >> 3)) << 6) + ((i & 1) | ((j & 1) << 1) | ((i & 2) << 1) | ((j & 2) << 2) | ((i & 4) << 2) | ((j & 4) << 3)));
-            
+            u32 dst_offset = ((((i >> 3) * (tex_width >> 3) + (j >> 3)) << 6) + ((j & 1) | ((i & 1) << 1) | ((j & 2) << 1) | ((i & 2) << 2) | ((j & 4) << 2) | ((i & 4) << 3)));
             ((u32 *)tex->data)[dst_offset] = abgr_px;
         }
     }
@@ -172,6 +197,7 @@ typedef struct {
     char username[40];
     char message[366];
     char timestamp[6];
+    char platform[10];
     C2D_Image image;
     bool hasImage;
 } MessageHistory;
@@ -191,11 +217,12 @@ void append_message(char* username, char* message, C2D_Image *image) {
     if (msgCount > 798) {
         remove_message(0);
     }
-    
+
 
     snprintf(history[msgCount].username, 40, "%s", username);
     snprintf(history[msgCount].message, 365, "%s", message);
     history[msgCount].timestamp[0] = '\0';
+    history[msgCount].platform[0] = '\0';
     if (image != NULL) {
         history[msgCount].image = *image;
         history[msgCount].hasImage = true;
@@ -208,6 +235,9 @@ void append_message(char* username, char* message, C2D_Image *image) {
 
 int scene = 2;
 int selbtn = 1;
+
+bool setupFromFailure = false;
+int setupReturnScene = 2;
 
 char username[21];
 char password[21];
@@ -229,6 +259,20 @@ char motd[1000] = {0};
 
 static char buffer[4096];
 static size_t bufferlen = 0;
+
+#define BROWSER_MAX 64
+#define BROWSER_ROWS 8
+
+typedef struct {
+    char name[256];
+    bool isDir;
+} BrowserEntry;
+
+static BrowserEntry browserEntries[BROWSER_MAX];
+static int browserCount = 0;
+static int browserSelected = 0;
+static int browserOffset = 0;
+static char browserPath[512] = "sdmc:/";
 
 u32 themecolor;
 u32 textcolor;
@@ -317,6 +361,8 @@ void readConfig() {
     char *param2 = strtok(NULL, "|");
     char *param3 = strtok(NULL, "|");
     char *param4 = strtok(NULL, "|");
+    char *param5 = strtok(NULL, "|");
+    char *param6 = strtok(NULL, "|");
 
     if (!param1 && !param2 && !param3 && !param4) {
         show_error("There was an error trying to read your saved data.\nPlease log in, change your theme, or toggle autologin to update your settings file.");
@@ -335,6 +381,12 @@ void readConfig() {
         }
     }
 
+    if (param5 != NULL && param5[0] != '\0')
+        snprintf(serverIP, sizeof(serverIP), "%s", param5);
+
+    if (param6 != NULL && param6[0] != '\0')
+        snprintf(serverPort, sizeof(serverPort), "%s", param6);
+
     fclose(f);
 
 }
@@ -347,9 +399,11 @@ void writeConfig() {
         return;
     }
 
-    char settings[80];
-    sprintf(settings, "%d|%s|%s|%d|\n", currentTheme, username, password, autologin_enabled);
-    fprintf(f, settings);
+    const char *savedUsername = username[0] ? username : autologin_username;
+    const char *savedPassword = password[0] ? password : autologin_password;
+
+    fprintf(f, "%d|%s|%s|%d|%s|%s|\n",
+            currentTheme, savedUsername, savedPassword, autologin_enabled, serverIP, serverPort);
     fclose(f);
 }
 
@@ -390,8 +444,65 @@ void decode(char *dst, const char *src, size_t size) {
     dst[j] = '\0';
 }
 
+bool isImageFile(const char *name) {
+    const char *ext = strrchr(name, '.');
+    return ext && (
+        !strcasecmp(ext, ".png") ||
+        !strcasecmp(ext, ".jpg") ||
+        !strcasecmp(ext, ".jpeg")
+    );
+}
+
+int loadBrowserDirectory(void) {
+    DIR *dir = opendir(browserPath);
+    if (!dir) return -1;
+
+    browserCount = 0;
+    browserSelected = 0;
+    browserOffset = 0;
+
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) && browserCount < BROWSER_MAX) {
+        if (entry->d_name[0] == '.')
+            continue;
+        char fullPath[800];
+        snprintf(fullPath, sizeof(fullPath), "%s%s%s",
+                 browserPath,
+                 strcmp(browserPath, "sdmc:/") ? "/" : "",
+                 entry->d_name);
+        struct stat st;
+        if (stat(fullPath, &st) != 0)
+            continue;
+        bool isDir = S_ISDIR(st.st_mode);
+        if (!isDir && !isImageFile(entry->d_name))
+            continue;
+        snprintf(browserEntries[browserCount].name,
+                 sizeof(browserEntries[browserCount].name),
+                 "%s", entry->d_name);
+        browserEntries[browserCount].isDir = isDir;
+        browserCount++;
+    }
+    closedir(dir);
+    return 0;
+}
+
+void browserParent(void) {
+    if (!strcmp(browserPath, "sdmc:/"))
+        return;
+
+    char *slash = strrchr(browserPath, '/');
+
+    if (!slash || slash <= browserPath + 5)
+        strcpy(browserPath, "sdmc:/");
+    else
+        *slash = '\0';
+}
+
 int main(int argc, char* argv[])
 {
+    int sock = -1;
+    int flags = 0;
     fsInit();
     romfsInit();
 	gfxInitDefault();
@@ -400,7 +511,7 @@ int main(int argc, char* argv[])
     C2D_Prepare();
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	C3D_RenderTarget* bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    httpcInit(1 * 1024);
+    httpcInit(0x100000);
 
     sbuffer = C2D_TextBufNew(300000);
 
@@ -411,26 +522,75 @@ int main(int argc, char* argv[])
     if (socInit(soc_buffer, 0x100000) != 0) {
         show_error("socInit failed.");
     }
-    exclusiveModeEnter();
+    readConfig();
 
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+
     if (sock < 0) {
         show_error("Could not create socket.");
+    } else {
+        struct sockaddr_in server;
+        memset(&server, 0, sizeof(server));
+        server.sin_family = AF_INET;
+        server.sin_port = htons(atoi(serverPort));
+        server.sin_addr.s_addr = inet_addr(serverIP);
+
+        if (connect(sock, (struct sockaddr*)&server, sizeof(server)) != 0) {
+            show_error("Aurorachat failed to connect to the server.\nPlease close the app and try again, if the issue persists, the servers may be down.");
+
+            closesocket(sock);
+            sock = -1;
+
+            scene = 11;
+            setupFromFailure = true;
+            setupReturnScene = 2;
+        }
     }
 
-    struct sockaddr_in server;
-    memset(&server, 0, sizeof(server));
-    server.sin_family = AF_INET;
-    server.sin_port = htons(atoi(SOCKET_PORT));
-    server.sin_addr.s_addr = inet_addr(SERVER_URL);
+    u8 model = 0xFF;
+    char detectsystem[10];
 
-    if (connect(sock, (struct sockaddr*)&server, sizeof(server)) != 0) {
-        show_error("Aurorachat failed to connect to the server.\nPlease close the app and try again, if the issue persists, the servers may be down.");
+    if (R_SUCCEEDED(cfguInit())) {
+        CFGU_GetSystemModel(&model);
+        cfguExit();
     }
+
+    switch (model) {
+        case CFG_MODEL_3DS:
+            strcpy(detectsystem, "3DS");
+            break;
+        case CFG_MODEL_3DSXL:
+            strcpy(detectsystem, "3DSXL");
+            break;
+        case CFG_MODEL_N3DS:
+            strcpy(detectsystem, "N3DS");
+            break;
+        case CFG_MODEL_2DS:
+            strcpy(detectsystem, "2DS");
+            break;
+        case CFG_MODEL_N3DSXL:
+            strcpy(detectsystem, "N3DSXL");
+            break;
+        case CFG_MODEL_N2DSXL:
+            strcpy(detectsystem, "N2DSXL");
+            break;
+        default:
+            strcpy(detectsystem, "evilmode");
+            break;
+    }
+
+    char platformmsg[32];
+    sprintf(platformmsg, "platform|%s|\n", detectsystem);
+    send(sock, platformmsg, strlen(platformmsg), 0);
+
+    autologin_ready = false;
+    setupFromFailure = false;
+    scene = 2;
+    selbtn = 1;
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    int flags = fcntl(sock, F_GETFL, 0);
+    flags = fcntl(sock, F_GETFL, 0);
     fcntl(sock, F_SETFL, flags | O_NONBLOCK);
 
 
@@ -439,6 +599,7 @@ int main(int argc, char* argv[])
     append_theme("Blue + Green", C2D_Color32(19, 22, 137, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(0, 63, 53, 255), C2D_Color32(0, 138, 116, 255));
     append_theme("Green + Blue", C2D_Color32(0, 63, 53, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(19, 22, 137, 255), C2D_Color32(19, 22, 180, 255));
     append_theme("Aurora Purple", C2D_Color32(108, 0, 152, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(83, 0, 116, 255), C2D_Color32(0, 0, 0, 255));
+    append_theme("Uzi's evil purple of doom and despair", C2D_Color32(145, 0, 118, 232), C2D_Color32(0, 0, 0, 255), C2D_Color32(131, 40, 145, 107), C2D_Color32(0, 0, 170, 255), C2D_Color32(0, 0, 255, 255));
 
 
     append_room("Type a room name");
@@ -447,7 +608,6 @@ int main(int argc, char* argv[])
     append_room("general");
     append_room("bots");
 
-    readConfig();
     C2D_Image image;
     bool imagevalid = false;
 
@@ -464,7 +624,7 @@ int main(int argc, char* argv[])
 
         char tempbuffer[1024];
         ssize_t len = recv(sock, tempbuffer, sizeof(tempbuffer) - 1, 0);
-    
+
         if (len == 0) {
             show_error("Connection interrupted.\nThe app will now close.");
             die = true;
@@ -473,9 +633,9 @@ int main(int argc, char* argv[])
         if (len < 0) {
             goto skip_recv;
         }
-    
+
         tempbuffer[len] = '\0';
-    
+
         if (bufferlen + len >= 4096) {
             bufferlen = 0;
         }
@@ -486,21 +646,22 @@ int main(int argc, char* argv[])
 
         char *line_start = buffer;
         char *newline_pos;
-    
+
         while ((newline_pos = strchr(line_start, '\n')) != NULL) {
-            *newline_pos = '\0'; 
-        
+            *newline_pos = '\0';
+
             if (newline_pos > line_start) {
-                
+
                 char* line = line_start;
 
     char *cmd = strtok(line, "|");
     char *param1 = strtok(NULL, "|");
     char *param2 = strtok(NULL, "|");
     char *param3 = strtok(NULL, "|");
-    
-    if (cmd && param1) {
-        
+    char *param4 = strtok(NULL, "|");
+
+    if (cmd && (!strcmp(cmd, "ok") || param1)) {
+
         if (!strcmp(cmd, "msg")) {
             decode(param1, param1, strlen(param1) + 1);
             decode(param2, param2, strlen(param2) + 1);
@@ -527,6 +688,11 @@ int main(int argc, char* argv[])
                              sizeof(history[msgCount - 1].timestamp),
                              "%H:%M", timeinfo);
                 }
+            }
+            if (param4 != NULL) {
+                snprintf(history[msgCount - 1].platform,
+                         sizeof(history[msgCount -1].platform), "%s", param4);
+
             }
             char totalmessage[500];
             if (param3 != NULL) {
@@ -558,18 +724,25 @@ int main(int argc, char* argv[])
         if (!strcmp(cmd, "ipbanned")) {
             show_error("Your IP address is banned.\nThe app will now close.");
             die = true;
+            goto freedom;
 		}
 
         if (!strcmp(cmd, "ok")) {
             errcde = 1;
-		}
+            if (loggingIn) {
+                loggingIn = false;
+                exclusiveModeEnter();
+                scene = 5;
+                selbtn = 1;
+            }
+            }
 
         if (!strcmp(cmd, "err")) {
             errcde = 2;
             sprintf(errRes, "%s", param1);
 		}
 
-        if(!strcmp(param1, "banned") && (errcde = 2)) {
+        if (param1 != NULL && !strcmp(param1, "banned") && (errcde = 2)) {
             char bnerror[150];
             sprintf(bnerror, "You are banned, reason:\n\n%s", param2);
             show_error(bnerror);
@@ -598,6 +771,11 @@ int main(int argc, char* argv[])
                         goto freedom;
                         selbtn = 1;
                     }
+                    if (!strcmp(errRes, "register_disabled")) {
+                        show_error("registration is currently disabled.\nplease try again later.\nthe app will now close.");
+                        die = true;
+                        goto freedom;
+                    }
                 }
 
                 if (loggingIn && (errcde == 2)) {
@@ -618,9 +796,9 @@ int main(int argc, char* argv[])
                 }
 
                 freedom:
-                errcde = 0;
-    }
-
+                    errcde = 0;
+                    if (die) break;
+            }
             }
 
             line_start = newline_pos + 1;
@@ -655,6 +833,13 @@ int main(int argc, char* argv[])
 			    sprintf(toSend, "msg|%s|\n", encoded);
 			    send(sock, toSend, strlen(toSend), flags);
 		    }
+		    if (hidKeysDown() & KEY_SELECT) {
+                strcpy(browserPath, "sdmc:/");
+                if (loadBrowserDirectory() == 0)
+                    scene = 10;
+                else
+                    show_error("Could not open SD card.");
+            }
         }
 
         if (scene == 7) {
@@ -732,8 +917,6 @@ int main(int argc, char* argv[])
                     sprintf(sender, "login|%s|%s|\njoin|general|\nhistory|1000\nmotd|\n", username, password);
 			        send(sock, sender, strlen(sender), flags);
                     loggingIn = true;
-                    scene = 5;
-                    selbtn = 1;
                     writeConfig();
                 }
             }
@@ -770,8 +953,6 @@ int main(int argc, char* argv[])
                     sprintf(sender, "register|%s|%s|\nlogin|%s|%s|\njoin|general|\nhistory|1000|\nmotd\n", username, password, username, password);
 			        send(sock, sender, strlen(sender), flags);
                     registering = true;
-                    scene = 5;
-                    selbtn = 1;
                     writeConfig();
                 }
             }
@@ -785,31 +966,157 @@ int main(int argc, char* argv[])
 
 		C2D_SceneBegin(top);
 
+        if (scene == 11) {
+            C2D_SceneBegin(top);
+
+            C2D_DrawRectSolid(0, 0, 0, 500, 50, C2D_Color32(0, 0, 20, 255));
+            C2D_DrawRectSolid(0, 50, 0, 500, 50, btncolor(1));
+            C2D_DrawRectSolid(0, 100, 0, 500, 50, btncolor(2));
+            C2D_DrawRectSolid(0, 150, 0, 500, 50, btncolor(3));
+
+            DrawText("Server Setup", 145, 15, 0, 0.6, 0.6,
+                     themes[currentTheme].textcolorinvert, true);
+
+            char iptext[50];
+            char porttext[50];
+
+            sprintf(iptext, "Server IP: %s", serverIP);
+            sprintf(porttext, "Port: %s", serverPort);
+
+            DrawText(iptext, 5, 65, 0, 0.6, 0.6,
+                     themes[currentTheme].textcolorinvert, true);
+
+            DrawText(porttext, 5, 115, 0, 0.6, 0.6,
+                     themes[currentTheme].textcolorinvert, true);
+
+            DrawText("Save and Connect", 5, 165, 0, 0.6, 0.6,
+                     themes[currentTheme].textcolorinvert, true);
+
+            C2D_SceneBegin(bottom);
+
+            DrawText(": Select\n: Navigate\n: Back",
+                     5, 5, 0, 0.5, 0.5,
+                     themes[currentTheme].textcolor, true);
+
+            if (hidKeysDown() & KEY_DOWN)
+                selbtn++;
+
+            if (hidKeysDown() & KEY_UP)
+                selbtn--;
+
+            if (selbtn < 1)
+                selbtn = 3;
+
+            if (selbtn > 3)
+                selbtn = 1;
+
+            if (hidKeysDown() & KEY_B) {
+                if (setupFromFailure) {
+                    die = true;
+                } else {
+                    scene = setupReturnScene;
+                    selbtn = 1;
+                }
+            }
+
+            if (hidKeysDown() & KEY_A) {
+                if (selbtn == 1) {
+                    SwkbdState swkbd;
+                    swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 1, 15);
+                    swkbdSetFeatures(&swkbd, SWKBD_PREDICTIVE_INPUT);
+                    swkbdSetHintText(&swkbd, "enter server ip");
+                    swkbdSetInitialText(&swkbd, serverIP);
+                    swkbdInputText(&swkbd, serverIP, sizeof(serverIP));
+                }
+
+                if (selbtn == 2) {
+                    SwkbdState swkbd;
+                    swkbdInit(&swkbd, SWKBD_TYPE_NUMPAD, 1, 5);
+                    swkbdSetHintText(&swkbd, "default is 7070");
+                    swkbdSetInitialText(&swkbd, serverPort);
+                    swkbdInputText(&swkbd, serverPort, sizeof(serverPort));
+                }
+
+                if (selbtn == 3) {
+                    int port = atoi(serverPort);
+                    u32 ip = inet_addr(serverIP);
+
+                    if (!serverIP[0] || ip == INADDR_NONE || port < 1 || port > 65535) {
+                        show_error("enter a valid address and port");
+                    } else {
+                        writeConfig();
+
+                        if (sock >= 0) {
+                            closesocket(sock);
+                            sock = -1;
+                        }
+
+                        sock = socket(AF_INET, SOCK_STREAM, 0);
+
+                        if (sock >= 0) {
+                            struct sockaddr_in server;
+                            memset(&server, 0, sizeof(server));
+                            server.sin_family = AF_INET;
+                            server.sin_port = htons(port);
+                            server.sin_addr.s_addr = ip;
+
+                            if (connect(sock, (struct sockaddr*)&server, sizeof(server)) != 0) {
+                                closesocket(sock);
+                                sock = -1;
+                            }
+                        }
+
+                        if (sock < 0) {
+                            show_error("couldn't connect\ncheck the address and port");
+                        } else {
+                            int socketFlags = fcntl(sock, F_GETFL, 0);
+                            if (socketFlags >= 0)
+                                fcntl(sock, F_SETFL, socketFlags | O_NONBLOCK);
+
+                            char platformmsg[32];
+                            sprintf(platformmsg, "platform|%s|\n", detectsystem);
+                            send(sock, platformmsg, strlen(platformmsg), 0);
+
+                            setupFromFailure = false;
+                            scene = setupReturnScene;
+                            selbtn = (setupReturnScene == 8) ? -1 : 1;
+                            hidScanInput();
+                        }
+                    }
+                }
+            }
+        }
 
         if (scene == 1) {
             C2D_SceneBegin(top);
             float y = chatscroll;
             char totalmessage[500];
+
             for (int i = 0; i < msgCount; i++) {
                 if (history[i].timestamp[0] != '\0') {
-                    sprintf(totalmessage, "[%s] <%s>: %s",
+                    if (history[i].platform[0] != '\0') {
+                        sprintf(totalmessage, "[%s] (%s) <%s>: %s",
+                            history[i].timestamp, history[i].platform, history[i].username, history[i].message);
+                    } else {
+                        sprintf(totalmessage, "[%s] <%s>: %s",
                             history[i].timestamp, history[i].username, history[i].message);
+                    }
                 } else {
                     sprintf(totalmessage, "<%s>: %s",
-                            history[i].username, history[i].message);
+                        history[i].username, history[i].message);
                 }
 
                 int timesToExt = strlen(totalmessage) / 39;
                 int lineH = 15 + timesToExt * 14;
 
                 if (history[i].hasImage == true) {
-                    lineH = lineH + 15 * 10;
+                    lineH += (int)(history[i].image.subtex->height * 0.4f);
                 }
 
                 if (y + lineH >= 0 && y <= 240) {
                     DrawText(totalmessage, 5, y, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
                     if (history[i].hasImage == true)
-                        C2D_DrawImageAtRotated(history[i].image, 50, y + lineH - 15 * 6.5, 0, 1.570796, NULL, 0.4, 0.4);
+                        C2D_DrawImageAt(history[i].image, 50, y + lineH - history[i].image.subtex->height * 0.4f, 0, NULL, 0.4f, 0.4f);
                 }
 
                 y += lineH;
@@ -826,7 +1133,9 @@ int main(int argc, char* argv[])
                 DrawText(serverinfo, 5, 0, 0, 0.7, 0.7, themes[currentTheme].textcolor, true);
 
             C2D_SceneBegin(bottom);
-            DrawText(": Send message\n: Scroll chat\n: Return to room selection", 5, 5, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+            DrawText(": Send message\n: Scroll chat\n: Return to room selection",
+                     5, 5, 0, 0.5, 0.5,
+                     themes[currentTheme].textcolor, true);
 
             if (hidKeysUp() & KEY_B) {
                 scene = 7;
@@ -898,10 +1207,12 @@ int main(int argc, char* argv[])
             C2D_DrawRectSolid(0, 0, 0, 500, 50, C2D_Color32(0, 0, 20, 255));
             C2D_DrawRectSolid(0, 50, 0, 500, 50, btncolor(1));
             C2D_DrawRectSolid(0, 100, 0, 500, 50, btncolor(2));
+            C2D_DrawRectSolid(0, 150, 0, 500, 50, btncolor(3));
 
             DrawText("Account", 167, 15, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Sign In", 170, 65, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Register", 165, 115, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Server IP", 165, 165, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
 
             if (hidKeysDown() & KEY_DOWN) {
                 selbtn++;
@@ -911,9 +1222,9 @@ int main(int argc, char* argv[])
             }
 
             if (selbtn < 1) {
-                selbtn = 2;
+                selbtn = 3;
             }
-            if (selbtn > 2) {
+            if (selbtn > 3) {
                 selbtn = 1;
             }
 
@@ -923,6 +1234,12 @@ int main(int argc, char* argv[])
                 }
                 if (selbtn == 2) {
                     scene = 4;
+                }
+                if (selbtn == 3) {
+                    setupReturnScene = 2;
+                    setupFromFailure = false;
+                    scene = 11;
+                    selbtn = 1;
                 }
             }
 
@@ -1077,13 +1394,13 @@ int main(int argc, char* argv[])
                     scene = 7;
                     selbtn = 0;
                 }
-                if (selbtn == 2) {
+                else if (selbtn == 2) {
                     scene = 6;
                     selbtn = currentTheme;
                 }
-                if (selbtn == 3) {
+                else if (selbtn == 3) {
                     scene = 8;
-                    selbtn = 1;
+                    selbtn = -1;
                 }
             }
         }
@@ -1134,12 +1451,13 @@ int main(int argc, char* argv[])
         if (scene == 8) {
             C2D_SceneBegin(top);
 
-            int menuscroll = 50 * selbtn;
+            int menuscroll = 50 * (selbtn == -1 ? 1 : selbtn);
 
             C2D_DrawRectSolid(0, 0 - menuscroll, 0, 500, 50, C2D_Color32(0, 0, 20, 255));
             C2D_DrawRectSolid(0, 50 - menuscroll, 0, 500, 50, btncolor(1));
             C2D_DrawRectSolid(0, 100 - menuscroll, 0, 500, 50, btncolor(2));
             C2D_DrawRectSolid(0, 150 - menuscroll, 0, 500, 50, btncolor(3));
+            C2D_DrawRectSolid(0, 200 - menuscroll, 0, 500, 50, btncolor(4));
 
             DrawText("Settings", 155, 15 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             if (autologin_enabled == 1) {
@@ -1149,45 +1467,42 @@ int main(int argc, char* argv[])
             }
             DrawText("Information", 5, 115 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Log Out", 5, 165 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-
-            if (hidKeysDown() & KEY_DOWN) {
-                selbtn++;
-            }
-            if (hidKeysDown() & KEY_UP) {
-                selbtn--;
-            }
-
-            if (selbtn < 1) {
-                selbtn = 3;
-            }
-            if (selbtn > 3) {
-                selbtn = 1;
-            }
+            DrawText("Server IP", 5, 215 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
 
             C2D_SceneBegin(bottom);
 
             DrawText(": Select\n: Navigate\n: Return to menu", 5, 5, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
 
-            if (hidKeysUp() & KEY_A) {
-                if (selbtn == 1) {
-                    if (autologin_enabled == 0) {
-                        autologin_enabled = 1;
-                    } else {
-                        autologin_enabled = 0;
-                    }
-                    writeConfig();
-                }
-                if (selbtn == 2) {
-                    scene = 9;
-                    selbtn = 1;
-                }
-                if (selbtn == 3) {
-                    scene = 2;
-                }
-            }
+            if (selbtn == -1) {
+                selbtn = 1;
+            } else {
+                if (hidKeysDown() & KEY_DOWN) selbtn++;
+                if (hidKeysDown() & KEY_UP) selbtn--;
 
-            if (hidKeysDown() & KEY_B) {
-                scene = 5;
+                if (selbtn < 1) selbtn = 4;
+                if (selbtn > 4) selbtn = 1;
+
+                if (hidKeysDown() & KEY_A) {
+                    if (selbtn == 1) {
+                        autologin_enabled = !autologin_enabled;
+                    }
+                    if (selbtn == 2) {
+                        scene = 9;
+                        selbtn = 1;
+                    }
+                    if (selbtn == 3) {
+                        scene = 2;
+                    }
+                    if (selbtn == 4) {
+                        setupReturnScene = 8;
+                        setupFromFailure = false;
+                        scene = 11;
+                        selbtn = 1;
+                    }
+                }
+                if (hidKeysDown() & KEY_B) {
+                    scene = 5;
+                }
             }
         }
 
@@ -1201,12 +1516,14 @@ int main(int argc, char* argv[])
             C2D_DrawRectSolid(0, 100 - menuscroll, 0, 500, 50, btncolor(2));
             C2D_DrawRectSolid(0, 150 - menuscroll, 0, 500, 50, btncolor(3));
             C2D_DrawRectSolid(0, 200 - menuscroll, 0, 500, 50, btncolor(4));
+            C2D_DrawRectSolid(0, 250 - menuscroll, 0, 500, 50, btncolor(5));
 
             DrawText("Information", 155, 15 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-            DrawText("Client Version: v7.1", 5, 65 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Client Version: v7.2", 5, 65 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Publish Date: TBD", 5, 115 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-            DrawText("Developed by Virtualle", 5, 165 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-            DrawText("Server Protocol: v7", 5, 215 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Originally Developed by Virtualle + Startendo", 5, 165 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Forked by googtendo", 5, 215 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Server Protocol: v7", 5, 265 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
 
             if (hidKeysDown() & KEY_DOWN) {
                 selbtn++;
@@ -1214,11 +1531,10 @@ int main(int argc, char* argv[])
             if (hidKeysDown() & KEY_UP) {
                 selbtn--;
             }
-
             if (selbtn < 1) {
-                selbtn = 4;
+                selbtn = 5;
             }
-            if (selbtn > 4) {
+            if (selbtn > 5) {
                 selbtn = 1;
             }
 
@@ -1230,12 +1546,256 @@ int main(int argc, char* argv[])
                 scene = 8;
             }
         }
+        if (scene == 10) {
+            u32 keys = hidKeysDown();
+
+            if ((keys & KEY_DOWN) && browserCount > 0) {
+                browserSelected++;
+                if (browserSelected >= browserCount)
+                    browserSelected = 0;
+            }
+
+            if ((keys & KEY_UP) && browserCount > 0) {
+                browserSelected--;
+                if (browserSelected < 0)
+                    browserSelected = browserCount - 1;
+            }
+
+            if (browserSelected < browserOffset)
+                browserOffset = browserSelected;
+
+            if (browserSelected >= browserOffset + BROWSER_ROWS)
+                browserOffset = browserSelected - BROWSER_ROWS + 1;
+
+            if (keys & KEY_B) {
+                if (!strcmp(browserPath, "sdmc:/")) {
+                    scene = 1;
+                } else {
+                    browserParent();
+                    loadBrowserDirectory();
+                }
+            }
+
+            if ((keys & KEY_A) && browserCount > 0) {
+                BrowserEntry *entry = &browserEntries[browserSelected];
+
+                char selectedPath[800];
+                snprintf(selectedPath, sizeof(selectedPath),
+                         "%s%s%s",
+                         browserPath,
+                         strcmp(browserPath, "sdmc:/") ? "/" : "",
+                         entry->name);
+                if (entry->isDir) {
+                    if (strlen(selectedPath) < sizeof(browserPath)) {
+                        strcpy(browserPath, selectedPath);
+                        loadBrowserDirectory();
+                    }
+                } else {
+                    const char *extension = strrchr(entry->name, '.');
+                    const char *contentType = NULL;
+
+                    if (extension && !strcasecmp(extension, ".png"))
+                        contentType = "image/png";
+                    else if (extension &&
+                        (!strcasecmp(extension, ".jpg") || !strcasecmp(extension, ".jpeg")))
+                        contentType = "image/jpeg";
+
+                    FILE *file = fopen(selectedPath, "rb");
+
+                        if (!file) {
+                            show_error("couldnt open image.");
+                        } else {
+                            fseek(file, 0, SEEK_END);
+                            long fileSize = ftell(file);
+                            rewind(file);
+
+                            if (fileSize > 1024 * 1024) {
+                                show_error("image must be below or at 1 MB.");
+                                fclose(file);
+                            } else {
+                                unsigned char *imageData = malloc(fileSize);
+
+                                if (!imageData) {
+                                    show_error("not enough memory.");
+                                    fclose(file);
+                                } else if (fread(imageData, 1, fileSize, file) !=
+                                    (size_t)fileSize) {
+                                    show_error("Could not read image.");
+                                free(imageData);
+                                fclose(file);
+                                } else {
+                                    fclose(file);
+
+                                    const char *login = username[0]
+                                    ? username : autologin_username;
+                                    const char *passwd = password[0]
+                                    ? password : autologin_password;
+
+                                    char encodedLogin[96];
+                                    char encodedPassword[96];
+                                    char authHeader[256];
+                                    char uploadURL[256];
+
+                                    encode(encodedLogin, login, sizeof(encodedLogin));
+                                    encode(encodedPassword, passwd, sizeof(encodedPassword));
+                                    snprintf(authHeader, sizeof(authHeader),
+                                             "V7 %s|%s|", encodedLogin, encodedPassword);
+
+                                    snprintf(uploadURL, sizeof(uploadURL),
+                                             "http://%s:7080/embeds", serverIP);
+                                        httpcContext context;
+                                        char response[128] = {0};
+                                        u32 status = 0;
+                                        u32 downloaded = 0;
+
+                                        Result result = httpcOpenContext(
+                                            &context, HTTPC_METHOD_POST, uploadURL, 0
+                                        );
+
+                                        if (R_FAILED(result)) {
+                                            show_error("couldn't open image upload request.");
+                                        } else {
+                                            bool requestStarted = false;
+                                            bool responseRead = false;
+
+                                            result = httpcAddRequestHeaderField(
+                                                &context, "Authorization", authHeader
+                                            );
+
+                                            if (R_SUCCEEDED(result))
+                                                result = httpcAddRequestHeaderField(
+                                                    &context, "Content-Type", contentType
+                                                );
+
+                                            if (R_SUCCEEDED(result))
+                                                result = httpcAddPostDataRaw(
+                                                    &context, (const u32 *)imageData, (u32)fileSize
+                                                );
+
+                                            if (R_SUCCEEDED(result))
+                                                result = httpcBeginRequest(&context);
+
+                                            if (R_FAILED(result)) {
+                                                show_error("image upload request failed.");
+                                            } else {
+                                                requestStarted = true;
+
+                                                if (R_FAILED(httpcGetResponseStatusCode(&context, &status))) {
+                                                    show_error("couldn't get upload response.");
+                                                } else {
+                                                    result = httpcDownloadData(
+                                                        &context, (u8 *)response,
+                                                                               sizeof(response) - 1, &downloaded
+                                                    );
+
+                                                    if (result == HTTPC_RESULTCODE_DOWNLOADPENDING) {
+                                                        show_error("server response was too large.");
+                                                    } else if (R_FAILED(result)) {
+                                                        show_error("couldn't read upload response.");
+                                                    } else {
+                                                        responseRead = true;
+                                                        response[downloaded] = '\0';
+
+                                                        if (status != 200) {
+                                                            switch (status) {
+                                                                case 400:
+                                                                    show_error("invalid image or image too large");
+                                                                    break;
+                                                                case 401:
+                                                                    show_error("invalid login");
+                                                                    break;
+                                                                case 403:
+                                                                    show_error("upload failed, banned or muted");
+                                                                    break;
+                                                                case 500:
+                                                                    show_error("server failed to process image");
+                                                                    break;
+                                                                default:
+                                                                    show_error("image upload failed");
+                                                                    break;
+                                                            }
+                                                        } else {
+                                                            while (downloaded > 0 &&
+                                                                (response[downloaded - 1] == '\n' ||
+                                                                response[downloaded - 1] == '\r')) {
+                                                                response[--downloaded] = '\0';
+                                                                }
+
+                                                                if (downloaded == 0) {
+                                                                    show_error("empty embed id was returned");
+                                                                } else {
+                                                                    char embedURL[512];
+                                                                    char encodedURL[1100];
+                                                                    char message[1200];
+
+                                                                    snprintf(embedURL, sizeof(embedURL),
+                                                                             "http://%s:7080/embeds/%s",
+                                                                             serverIP, response);
+
+                                                                    encode(encodedURL, embedURL, sizeof(encodedURL));
+
+                                                                    snprintf(message, sizeof(message),
+                                                                             "msg|%s|\n", encodedURL);
+
+                                                                    send(sock, message, strlen(message), 0);
+                                                                    scene = 1;
+                                                                }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if (requestStarted && !responseRead)
+                                                httpcCancelConnection(&context);
+
+                                            httpcCloseContext(&context);
+                                        }
+                                        free(imageData);
+                                    }
+                            }
+                        }
+                    }
+                }
+
+            if (scene == 10) {
+                C2D_SceneBegin(top);
+
+                DrawText("select an image", 5, 2, 0, 0.65, 0.65,
+                         themes[currentTheme].textcolor, false);
+
+                DrawText(browserPath, 5, 22, 0, 0.42, 0.42,
+                         themes[currentTheme].textcolor, false);
+
+                for (int i = browserOffset;
+                     i < browserCount && i < browserOffset + BROWSER_ROWS;
+                i++) {
+                    float y = 48 + (i - browserOffset) * 23;
+                    if (i == browserSelected) {
+                        C2D_DrawRectSolid(0, y - 2, 0, 400, 22,
+                            themes[currentTheme].selbtncolor);
+                    }
+                    char label[280];
+                    const char *icon = browserEntries[i].isDir ? "" : "";
+                    snprintf(label, sizeof(label), "%s %s",
+                             icon, browserEntries[i].name);
+                    DrawText(label, 6, y, 0, 0.48, 0.48,
+                             i == browserSelected
+                             ? themes[currentTheme].textcolorinvert
+                             : themes[currentTheme].textcolor,
+                             false);
+                }
+                C2D_SceneBegin(bottom);
+                DrawText(" Open / Select\n /  Navigate\n Back",
+                         5, 5, 0, 0.5, 0.5,
+                         themes[currentTheme].textcolor, true);
+            }
+        }
 
         if (motdFrameCounter >= 3600) {
             send(sock, "motd|\n", strlen("motd|\n"), flags);
             motdFrameCounter = 0;
         }
-        
+
         motdFrameCounter++;
 
 
@@ -1247,7 +1807,9 @@ int main(int argc, char* argv[])
 	}
 
 	exclusiveModeExit();
+    httpcExit();
 	gfxExit();
+    writeConfig();
     fsExit();
     if (sock >= 0)
         closesocket(sock);
