@@ -583,7 +583,6 @@ int main(int argc, char* argv[])
     sprintf(platformmsg, "platform|%s|\n", detectsystem);
     send(sock, platformmsg, strlen(platformmsg), 0);
 
-    autologin_ready = false;
     setupFromFailure = false;
     scene = 2;
     selbtn = 1;
@@ -601,9 +600,6 @@ int main(int argc, char* argv[])
     append_theme("Aurora Purple", C2D_Color32(108, 0, 152, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(255, 255, 255, 255), C2D_Color32(83, 0, 116, 255), C2D_Color32(0, 0, 0, 255));
     append_theme("Uzi's evil purple of doom and despair", C2D_Color32(145, 0, 118, 232), C2D_Color32(0, 0, 0, 255), C2D_Color32(131, 40, 145, 107), C2D_Color32(0, 0, 170, 255), C2D_Color32(0, 0, 255, 255));
 
-
-    append_room("Type a room name");
-    append_room("DM a username");
 
     append_room("general");
     append_room("bots");
@@ -843,16 +839,32 @@ int main(int argc, char* argv[])
         }
 
         if (scene == 7) {
-		    if (hidKeysDown() & KEY_A && (selbtn == 0)) {
+		    if (hidKeysDown() & KEY_Y) {
 			    char croomname[30];
 			    SwkbdState swkbd;
                 swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 30);
                 swkbdSetFeatures(&swkbd, SWKBD_PREDICTIVE_INPUT);
-                swkbdSetHintText(&swkbd, "Type a custom room name...");
-
+                swkbdSetHintText(&swkbd, "Enter a room name\n@[username] to DM. Both users need to do this.");
 			    swkbdInputText(&swkbd, croomname, sizeof(croomname));
 
-			    char sender[150];
+                if (croomname[0]) {
+                    char sender[150];
+                    memset(history, 0, sizeof(history));
+                    msgCount = 0;
+                    chatscroll = 150;
+                    if (croomname[0] == '@') {
+                        append_message("Local", "Welcome to DMs! Please note that both users must be actively DMing each other at the same time for it to work.", NULL);
+                    } else {
+                        append_message("Local", "Welcome to aurorachat!", NULL);
+                    }
+                    sprintf(sender, "join|%s|\nhistory|1000|\n", croomname);
+                    send(sock, sender, strlen(sender), flags);
+                    sprintf(roomname, "%s", croomname);
+                    scene = 1;
+                }
+            }
+        }
+			    /*char sender[150];
 
 			    memset(history, 0, sizeof(history));
                 msgCount = 0;
@@ -862,8 +874,8 @@ int main(int argc, char* argv[])
                 send(sock, sender, strlen(sender), flags);
                 sprintf(roomname, "%s", croomname);
                 scene = 1;
-		    }
-            if (hidKeysDown() & KEY_A && (selbtn == 1)) {
+		    }*/
+            /*if (hidKeysDown() & KEY_A && (selbtn == 1)) {
 			    char croomname[30];
 			    SwkbdState swkbd;
                 swkbdInit(&swkbd, SWKBD_TYPE_NORMAL, 2, 30);
@@ -883,7 +895,7 @@ int main(int argc, char* argv[])
                 sprintf(roomname, "@%s", croomname);
                 scene = 1;
 		    }
-        }
+        }*/
 
 
         if (scene == 3) {
@@ -1181,10 +1193,10 @@ int main(int argc, char* argv[])
             }
 
             C2D_SceneBegin(bottom);
-            DrawText(": Select\n: Navigate\n: Return to menu", 5, 5, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+            DrawText(": Select\n: Change room\n: Navigate\n: Return to menu", 5, 5, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
 
             if (hidKeysDown() & KEY_A) {
-                if (selbtn != 0 && selbtn != 1) {
+                if (selbtn >= 0 && selbtn < roomCount) {
                     char sender[150];
                     memset(history, 0, sizeof(history));
                     msgCount = 0;
@@ -1785,7 +1797,7 @@ int main(int argc, char* argv[])
                              false);
                 }
                 C2D_SceneBegin(bottom);
-                DrawText(" Open / Select\n /  Navigate\n Back",
+                DrawText(" Open\n Navigate\n Back",
                          5, 5, 0, 0.5, 0.5,
                          themes[currentTheme].textcolor, true);
             }
