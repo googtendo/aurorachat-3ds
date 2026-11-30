@@ -13,7 +13,7 @@
 #include <dirent.h>
 
 #ifndef DEFAULT_IP
-#define DEFAULT_IP "192.168.0.6"
+#define DEFAULT_IP "144.217.26.87"
 #endif
 
 #ifndef DEFAULT_PORT
