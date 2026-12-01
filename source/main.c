@@ -10,7 +10,9 @@
 #include <time.h>
 #include "exclusiveMode.h"
 #include <3ds/services/httpc.h>
+#include <3ds/services/frd.h>
 #include <dirent.h>
+#include <strings.h>
 
 #ifndef DEFAULT_IP
 #define DEFAULT_IP "144.217.26.87"
@@ -157,6 +159,11 @@ C2D_Image load_png(const char *path, bool valid) {
 
 
 int cGET(const char *url, const char *filename) {
+    const char *host = strstr(url, "://");
+    if (host) {
+        host += 3;
+        if (!strncasecmp(host, "localhost", 9)) return -1;
+    }
     CURL *curl = curl_easy_init();
     if (!curl) return -1;
 
@@ -243,6 +250,7 @@ char username[21];
 char password[21];
 
 float chatscroll = 150.0;
+int touch = 0;
 
 int errcde = 0;
 char errRes[30] = {0};
@@ -256,6 +264,11 @@ char servername[30] = {0};
 char roomname[40] = {0};
 
 char motd[1000] = {0};
+
+char rules[4096] = {0};
+bool rulesload = false;;
+C2D_TextBuf rulesbuffer;
+C2D_Text rulestext;
 
 static char buffer[4096];
 static size_t bufferlen = 0;
@@ -279,7 +292,7 @@ u32 textcolor;
 u32 textcolorinvert;
 
 typedef struct {
-    char name[30];
+    char name[50];
     u32 themecolor;
     u32 textcolor;
     u32 textcolorinvert;
@@ -472,9 +485,10 @@ int loadBrowserDirectory(void) {
                  strcmp(browserPath, "sdmc:/") ? "/" : "",
                  entry->d_name);
         struct stat st;
-        if (stat(fullPath, &st) != 0)
+        if (entry->d_type != DT_DIR && entry->d_type != DT_REG &&
+            stat(fullPath, &st) != 0)
             continue;
-        bool isDir = S_ISDIR(st.st_mode);
+        bool isDir = entry->d_type == DT_DIR || (entry->d_type != DT_REG && S_ISDIR(st.st_mode));
         if (!isDir && !isImageFile(entry->d_name))
             continue;
         snprintf(browserEntries[browserCount].name,
@@ -499,6 +513,22 @@ void browserParent(void) {
         *slash = '\0';
 }
 
+bool frdReady = false;
+bool frdLoggedIn = false;
+
+void friendstatus(const char *room) {
+    if (!frdLoggedIn) return;
+    char status[FRIEND_GAME_MODE_DESCRIPTION_LEN] = {0};
+    if (room && room[0]) {
+        snprintf(status, sizeof(status), "in #%s", room);
+    } else {
+        strcpy(status, "in menus");
+    }
+    FriendGameModeDescription desc = {0};
+    for (int i = 0; status[i] && i < FRIEND_GAME_MODE_DESCRIPTION_LEN - 1; i++)
+        desc[i] = (u16)(unsigned char)status[i];
+    FRD_UpdateGameModeDescription(&desc);
+}
 int main(int argc, char* argv[])
 {
     int sock = -1;
@@ -512,8 +542,29 @@ int main(int argc, char* argv[])
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	C3D_RenderTarget* bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     httpcInit(0x100000);
+    frdReady = R_SUCCEEDED(frdInit(true));
+
+    if (frdReady) {
+        bool loggedIn = false;
+
+        if (R_SUCCEEDED(FRD_HasLoggedIn(&loggedIn)) && loggedIn) {
+            frdLoggedIn = true;
+        } else {
+            Handle frdEvent;
+
+            if (R_SUCCEEDED(svcCreateEvent(&frdEvent, RESET_ONESHOT))) {
+                if (R_SUCCEEDED(FRD_Login(frdEvent)) &&
+                    R_SUCCEEDED(svcWaitSynchronization(frdEvent, 10000000000ULL))) {
+                    loggedIn = false;
+                frdLoggedIn = R_SUCCEEDED(FRD_HasLoggedIn(&loggedIn)) && loggedIn;
+                    }
+                    svcCloseHandle(frdEvent);
+            }
+        }
+    }
 
     sbuffer = C2D_TextBufNew(300000);
+    rulesbuffer = C2D_TextBufNew(10000);
 
 	u32 *soc_buffer = memalign(0x1000, 0x100000);
     if (!soc_buffer) {
@@ -613,6 +664,15 @@ int main(int argc, char* argv[])
 
 		hidScanInput();
 
+        if ((scene == 1 || scene == 12) && (hidKeysHeld() & KEY_TOUCH)) {
+            touchPosition touchPos;
+            hidTouchRead(&touchPos);
+            if (hidKeysDown() & KEY_TOUCH)
+                touch = touchPos.py;
+            chatscroll += touchPos.py - touch;
+            touch = touchPos.py;
+        }
+
 		fd_set readfds;
 
         FD_ZERO(&readfds);
@@ -656,7 +716,7 @@ int main(int argc, char* argv[])
     char *param3 = strtok(NULL, "|");
     char *param4 = strtok(NULL, "|");
 
-    if (cmd && (!strcmp(cmd, "ok") || param1)) {
+    if (cmd && (!strcmp(cmd, "ok") || param1 || !strcmp(cmd, "rules"))) {
 
         if (!strcmp(cmd, "msg")) {
             decode(param1, param1, strlen(param1) + 1);
@@ -717,6 +777,20 @@ int main(int argc, char* argv[])
             decode(motd, param1, sizeof(motd));
 		}
 
+		if (!strcmp(cmd, "rules")) {
+            if (param1)
+                decode(rules, param1, sizeof(rules));
+            else
+                rules[0] = '\0';
+
+            C2D_TextBufClear(rulesbuffer);
+            if (rules[0]) {
+                C2D_TextParse(&rulestext, rulesbuffer, rules);
+                C2D_TextOptimize(&rulestext);
+            }
+            rulesload = true;
+        }
+
         if (!strcmp(cmd, "ipbanned")) {
             show_error("Your IP address is banned.\nThe app will now close.");
             die = true;
@@ -730,7 +804,8 @@ int main(int argc, char* argv[])
                 exclusiveModeEnter();
                 scene = 5;
                 selbtn = 1;
-            }
+                friendstatus(roomname);
+                }
             }
 
         if (!strcmp(cmd, "err")) {
@@ -860,6 +935,7 @@ int main(int argc, char* argv[])
                     sprintf(sender, "join|%s|\nhistory|1000|\n", croomname);
                     send(sock, sender, strlen(sender), flags);
                     sprintf(roomname, "%s", croomname);
+                    friendstatus(roomname);
                     scene = 1;
                 }
             }
@@ -926,6 +1002,7 @@ int main(int argc, char* argv[])
             if (hidKeysUp() & KEY_A) {
                 if (selbtn == 3) {
                     char sender[200];
+                    strcpy(roomname, "general");
                     sprintf(sender, "login|%s|%s|\njoin|general|\nhistory|1000\nmotd|\n", username, password);
 			        send(sock, sender, strlen(sender), flags);
                     loggingIn = true;
@@ -962,6 +1039,7 @@ int main(int argc, char* argv[])
             if (hidKeysUp() & KEY_A) {
                 if (selbtn == 3) {
                     char sender[200];
+                    strcpy(roomname, "general");
                     sprintf(sender, "register|%s|%s|\nlogin|%s|%s|\njoin|general|\nhistory|1000|\nmotd\n", username, password, username, password);
 			        send(sock, sender, strlen(sender), flags);
                     registering = true;
@@ -1099,6 +1177,52 @@ int main(int argc, char* argv[])
             }
         }
 
+        if (scene == 12) {
+            /*
+            C2D_SceneBegin(top);
+
+            C2D_DrawRectSolid(0, 0, 0, 500, 29, themes[currentTheme].themecolor);
+            DrawText("rules", 5, 2, 0, 0.7, 0.7, themes[currentTheme].textcolor, true);
+
+
+            if (!rulesload) {
+            } else if (!rules[0]) {
+                DrawText("server has no rules", 5, 40, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+            } else {
+                C2D_DrawText(&rulestext, C2D_WithColor | C2D_WordWrap, 5, 35 - chatscroll, 0, 0.5, 0.5, themes[currentTheme].textcolor, 320.0f);
+            }
+            */
+
+            C2D_SceneBegin(bottom);
+
+            if (!rulesload) {
+            } else if (!rules[0]) {
+                DrawText("server has no rules", 5, 40, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+            } else {
+                C2D_DrawText(&rulestext, C2D_WithColor | C2D_WordWrap, 5, 35 - chatscroll, 0, 0.5, 0.5, themes[currentTheme].textcolor, 310.0f);
+            }
+            C2D_DrawRectSolid(0, 190, 0, 320, 50, themes[currentTheme].themecolor);
+            DrawText(": Scroll rules\n: Return to menu", 5, 200, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+
+            C2D_SceneBegin(top);
+
+            if (rulesload && rules[0]) {
+                C2D_DrawText(&rulestext, C2D_WithColor | C2D_WordWrap, 5, 245 - chatscroll, 0, 0.5, 0.5, themes[currentTheme].textcolor, 310.0f);
+            }
+
+
+            if (hidKeysHeld() & KEY_UP)
+                chatscroll -= 3;
+
+            if (hidKeysHeld() & KEY_DOWN)
+                chatscroll += 3;
+
+            if (hidKeysDown() & KEY_B) {
+                scene = 5;
+                selbtn = 4;
+            }
+        }
+
         if (scene == 1) {
             C2D_SceneBegin(top);
             float y = chatscroll;
@@ -1152,6 +1276,7 @@ int main(int argc, char* argv[])
             if (hidKeysUp() & KEY_B) {
                 scene = 7;
                 selbtn = 1;
+                friendstatus(NULL);
             }
 
             if (hidKeysHeld() & KEY_UP) {
@@ -1205,6 +1330,7 @@ int main(int argc, char* argv[])
                     sprintf(sender, "join|%s|\nhistory|1000|\n", rooms[selbtn].name);
                     send(sock, sender, strlen(sender), flags);
                     sprintf(roomname, "%s", rooms[selbtn].name);
+                    friendstatus(roomname);
                     scene = 1;
                 }
             }
@@ -1259,6 +1385,7 @@ int main(int argc, char* argv[])
 
             if (autologin_ready) {
                 char sender[200];
+                strcpy(roomname, "general");
                 sprintf(sender, "login|%s|%s|\njoin|general|\nhistory|1000\nmotd|\n", autologin_username, autologin_password);
 			    send(sock, sender, strlen(sender), flags);
                 loggingIn = true;
@@ -1376,11 +1503,13 @@ int main(int argc, char* argv[])
             C2D_DrawRectSolid(0, 50, 0, 500, 50, btncolor(1));
             C2D_DrawRectSolid(0, 100, 0, 500, 50, btncolor(2));
             C2D_DrawRectSolid(0, 150, 0, 500, 50, btncolor(3));
+            C2D_DrawRectSolid(0, 200, 0, 500, 50, btncolor(4));
 
             DrawText("Main Menu", 158, 15, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Chat", 174, 65, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Themes", 165, 115, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Settings", 163, 165, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Rules", 174, 215, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
 
             if (hidKeysDown() & KEY_DOWN) {
                 selbtn++;
@@ -1390,9 +1519,9 @@ int main(int argc, char* argv[])
             }
 
             if (selbtn < 1) {
-                selbtn = 3;
+                selbtn = 4;
             }
-            if (selbtn > 3) {
+            if (selbtn > 4) {
                 selbtn = 1;
             }
 
@@ -1413,6 +1542,13 @@ int main(int argc, char* argv[])
                 else if (selbtn == 3) {
                     scene = 8;
                     selbtn = -1;
+                }
+                else if (selbtn == 4) {
+                    rules[0] = '\0';
+                    rulesload = false;
+                    chatscroll = 0;
+                    send(sock, "rules|\n", strlen("rules|\n"), flags);
+                    scene = 12;
                 }
             }
         }
@@ -1823,6 +1959,13 @@ int main(int argc, char* argv[])
 	gfxExit();
     writeConfig();
     fsExit();
+    if (frdReady) {
+        if (frdLoggedIn) {
+            friendstatus(NULL);
+            FRD_Logout();
+        }
+        frdExit();
+    }
     if (sock >= 0)
         closesocket(sock);
 }
