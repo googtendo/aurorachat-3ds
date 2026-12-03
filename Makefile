@@ -38,12 +38,12 @@ DATA		:=	data
 INCLUDES	:=	include
 GRAPHICS	:=	gfx
 GFXBUILD	:=	$(BUILD)
-#ROMFS		:=	romfs
+ROMFS		:=	romfs
 #GFXBUILD	:=	$(ROMFS)/gfx
 ICON := meta/icon.png
 APP_TITLE := Aurorachat
 APP_DESCRIPTION := A chatting app for Homebrewed Nintendo consoles
-APP_AUTHOR := Startendo
+APP_AUTHOR := googtendo
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -61,7 +61,7 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro2d -lcitro3d -lctru -lm
+LIBS	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro2d -lcitro3d -lctru -lm -lcwav -lncsnd
 
 CFLAGS += `curl-config --cflags`
 LDFLAGS += `curl-config --libs`
@@ -70,7 +70,7 @@ LDFLAGS += `curl-config --libs`
 # list of directories containing libraries, this must be the top level containing
 # include and lib
 #---------------------------------------------------------------------------------
-LIBDIRS	:= $(PORTLIBS) $(CTRULIB)
+LIBDIRS	:= $(PORTLIBS) $(CTRULIB) $(CURDIR)/../libcwav $(CURDIR)/../libcwav/libncsnd
 
 
 #---------------------------------------------------------------------------------

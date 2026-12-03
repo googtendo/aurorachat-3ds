@@ -4,6 +4,9 @@ BasicInfo:
   ProductCode             : "CTR-P-AURC"
   ContentType             : Application
   Logo                    : Homebrew # Nintendo / Licensed / Distributed / iQue / iQueForSystem
+
+RomFs:
+  RootPath                : "../romfs"
   
 TitleInfo:
   UniqueId                : 0x1AC2

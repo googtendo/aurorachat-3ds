@@ -13,6 +13,10 @@
 #include <3ds/services/frd.h>
 #include <dirent.h>
 #include <strings.h>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#define CWAV_DISABLE_CSND
+#include "cwav.h"
 
 #ifndef DEFAULT_IP
 #define DEFAULT_IP "144.217.26.87"
@@ -287,6 +291,106 @@ static int browserSelected = 0;
 static int browserOffset = 0;
 static char browserPath[512] = "sdmc:/";
 
+static char autoUploadPath[800] = {0};
+
+typedef struct {
+    u16 x0, y0, x1, y1;
+} DrawLine;
+
+static DrawLine drawLines[2048];
+static int drawLineCount = 0;
+static int drawLastX = -1;
+static int drawLastY = -1;
+
+bool isImageFile(const char *name);
+int dcimimage(char *path, size_t pathSize, struct stat *latestStat) {
+    DIR *dcim = opendir("sdmc:/DCIM");
+    if (!dcim) return -1;
+    path[0] = '\0';
+    memset(latestStat, 0, sizeof(*latestStat));
+    struct dirent *folder;
+    while ((folder = readdir(dcim))) {
+        if (folder->d_name[0] == '.')
+            continue;
+        char folderPath[800];
+        snprintf(folderPath, sizeof(folderPath), "sdmc:/DCIM/%s", folder->d_name);
+        struct stat folderStat;
+        if (stat(folderPath, &folderStat) != 0 || !S_ISDIR(folderStat.st_mode))
+            continue;
+        DIR *dir = opendir(folderPath);
+        if (!dir) continue;
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            if (!isImageFile(entry->d_name))
+                continue;
+            char imagePath[800];
+            snprintf(imagePath, sizeof(imagePath),
+                     "%s/%s", folderPath, entry->d_name);
+            struct stat imageStat;
+            if (stat(imagePath, &imageStat) != 0 ||
+                !S_ISREG(imageStat.st_mode))
+                continue;
+            if (path[0] && imageStat.st_mtime <= latestStat->st_mtime)
+                continue;
+            snprintf(path, pathSize, "%s", imagePath);
+            *latestStat = imageStat;
+        }
+        closedir(dir);
+    }
+
+    closedir(dcim);
+    return path[0] ? 0 : -1;
+}
+
+int saveDrawing(void) {
+    static unsigned char pixels[320 * 240 * 3];
+        memset(pixels, 255, sizeof(pixels));
+        for (int i = 0; i < drawLineCount; i++) {
+            int x0 = drawLines[i].x0;
+            int y0 = drawLines[i].y0;
+            int x1 = drawLines[i].x1;
+            int y1 = drawLines[i].y1;
+            int dx = abs(x1 - x0);
+            int sx = x0 < x1 ? 1 : -1;
+            int dy = -abs(y1 - y0);
+            int sy = y0 < y1 ? 1 : -1;
+            int err = dx + dy;
+
+            while (1) {
+                for (int py = y0 - 2; py <= y0 + 2; py++) {
+                    for (int px = x0 - 2; px <= x0 + 2; px++) {
+                        if (px >= 0 && px < 320 && py >= 0 && py < 240) {
+                            int offset = (py * 320 + px) * 3;
+                            pixels[offset] = 0;
+                            pixels[offset + 1] = 0;
+                            pixels[offset + 2] = 0;
+                        }
+                    }
+                }
+
+                if (x0 == x1 && y0 == y1)
+                    break;
+
+                int e2 = 2 * err;
+
+                if (e2 >= dy) {
+                    err += dy;
+                    x0 += sx;
+                }
+
+                if (e2 <= dx) {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        }
+
+        return stbi_write_png(
+            "sdmc:/3ds/aurorachat-v7/drawing.png",
+            320, 240, 3, pixels, 320 * 3
+        );
+}
+
 u32 themecolor;
 u32 textcolor;
 u32 textcolorinvert;
@@ -341,6 +445,49 @@ char autologin_username[30];
 char autologin_password[30];
 bool autologin_ready = false;
 int autologin_enabled = 1;
+
+static CWAV bgm;
+static CWAV veritypregnate;
+static bool bgmload = false;
+static bool pregnateload = false;
+static bool verityknowing = false;
+static int rtimer = 0;
+
+
+
+int loadAudio(CWAV *audio, const char* filename) {
+   cwavFileLoad(audio, filename, 1);
+   if (audio->loadStatus != CWAV_SUCCESS) {
+        cwavFileFree(audio);
+        return 1;
+   }
+   return 0;
+}
+
+void audioLoopCheck() {
+    if (bgmload && !verityknowing && !cwavIsPlaying(&bgm)) {
+        cwavPlay(&bgm, 0, -1);
+    }
+}
+
+void pregnate() {
+    if (!pregnateload) return;
+    if (verityknowing) {
+        cwavStop(&veritypregnate, -1, -1);
+        verityknowing = false;
+        if (bgmload)
+            cwavPlay(&bgm, 0, -1);
+    } else {
+        if (bgmload)
+            cwavStop(&bgm, -1, -1);
+        cwavPlayResult result = cwavPlay(&veritypregnate, 0, -1);
+        if (result.playStatus == CWAV_SUCCESS) {
+            verityknowing = true;
+        } else if (bgmload) {
+            cwavPlay(&bgm, 0, -1);
+        }
+    }
+}
 
 /*
 
@@ -529,6 +676,26 @@ void friendstatus(const char *room) {
         desc[i] = (u16)(unsigned char)status[i];
     FRD_UpdateGameModeDescription(&desc);
 }
+
+const char *getSystemModel(u8 model) {
+    switch (model) {
+        case CFG_MODEL_3DS:
+            return "3DS";
+        case CFG_MODEL_3DSXL:
+            return "3DSXL";
+        case CFG_MODEL_N3DS:
+            return "N3DS";
+        case CFG_MODEL_2DS:
+            return "2DS";
+        case CFG_MODEL_N3DSXL:
+            return "N3DSXL";
+        case CFG_MODEL_N2DSXL:
+            return "N2DSXL";
+        default:
+            return "evilmode";
+    }
+}
+
 int main(int argc, char* argv[])
 {
     int sock = -1;
@@ -538,6 +705,20 @@ int main(int argc, char* argv[])
 	gfxInitDefault();
 	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
     C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    ndspInit();
+    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    cwavUseEnvironment(CWAV_ENV_DSP);
+    if (loadAudio(&bgm, "romfs:/bgm.cwav") == 0) {
+        cwavPlayResult result = cwavPlay(&bgm, 0, -1);
+        if (result.playStatus == CWAV_SUCCESS) {
+            bgmload = true;
+        } else {
+            cwavFileFree(&bgm);
+        }
+    }
+    if (loadAudio(&veritypregnate, "romfs:/pregnate.cwav") == 0) {
+            pregnateload = true;
+        } 
     C2D_Prepare();
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	C3D_RenderTarget* bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
@@ -599,36 +780,13 @@ int main(int argc, char* argv[])
     }
 
     u8 model = 0xFF;
-    char detectsystem[10];
 
     if (R_SUCCEEDED(cfguInit())) {
         CFGU_GetSystemModel(&model);
         cfguExit();
     }
 
-    switch (model) {
-        case CFG_MODEL_3DS:
-            strcpy(detectsystem, "3DS");
-            break;
-        case CFG_MODEL_3DSXL:
-            strcpy(detectsystem, "3DSXL");
-            break;
-        case CFG_MODEL_N3DS:
-            strcpy(detectsystem, "N3DS");
-            break;
-        case CFG_MODEL_2DS:
-            strcpy(detectsystem, "2DS");
-            break;
-        case CFG_MODEL_N3DSXL:
-            strcpy(detectsystem, "N3DSXL");
-            break;
-        case CFG_MODEL_N2DSXL:
-            strcpy(detectsystem, "N2DSXL");
-            break;
-        default:
-            strcpy(detectsystem, "evilmode");
-            break;
-    }
+    const char *detectsystem = getSystemModel(model);
 
     char platformmsg[32];
     sprintf(platformmsg, "platform|%s|\n", detectsystem);
@@ -663,13 +821,34 @@ int main(int argc, char* argv[])
 	{
 
 		hidScanInput();
+        audioLoopCheck();
+
+        if (scene == 5) {
+            if (rtimer > 0)
+            rtimer--;
+        if (hidKeysDown() & KEY_R) {
+            if (rtimer > 0) {
+                pregnate();
+                rtimer = 0;
+            } else {
+                rtimer = 30;
+            }
+        }
+    } else {
+        rtimer = 0;
+    }
+
 
         if ((scene == 1 || scene == 12) && (hidKeysHeld() & KEY_TOUCH)) {
             touchPosition touchPos;
             hidTouchRead(&touchPos);
             if (hidKeysDown() & KEY_TOUCH)
                 touch = touchPos.py;
-            chatscroll += touchPos.py - touch;
+            if (scene == 1)
+                chatscroll += touchPos.py - touch;
+            else
+                chatscroll -= touchPos.py - touch;
+
             touch = touchPos.py;
         }
 
@@ -909,7 +1088,14 @@ int main(int argc, char* argv[])
                 if (loadBrowserDirectory() == 0)
                     scene = 10;
                 else
-                    show_error("Could not open SD card.");
+                    show_error("couldn't open sd card");
+            }
+
+            if (hidKeysDown() & KEY_Y) {
+                drawLineCount = 0;
+                drawLastX = -1;
+                drawLastY = -1;
+                scene = 13;
             }
         }
 
@@ -1044,6 +1230,43 @@ int main(int argc, char* argv[])
 			        send(sock, sender, strlen(sender), flags);
                     registering = true;
                     writeConfig();
+                }
+            }
+        }
+
+        if (scene == 13) {
+            if (hidKeysDown() & KEY_B) {
+                scene = 1;
+                drawLastX = -1;
+            }
+            if (hidKeysHeld() & KEY_TOUCH) {
+                touchPosition pos;
+                hidTouchRead(&pos);
+                if (drawLastX < 0) {
+                    if (drawLineCount < 2048) {
+                        drawLines[drawLineCount] = (DrawLine) {
+                            pos.px, pos.py, pos.px, pos.py
+                        };
+                        drawLineCount++;
+                    }
+                } else if ((drawLastX != pos.px || drawLastY != pos.py) && drawLineCount < 2048) {
+                    drawLines[drawLineCount] = (DrawLine) {
+                        drawLastX, drawLastY, pos.px, pos.py
+                    };
+                    drawLineCount++;
+                }
+                drawLastX = pos.px;
+                drawLastY = pos.py;
+            } else {
+                drawLastX = -1;
+                drawLastY = -1;
+            }
+            if (hidKeysDown() & KEY_A) {
+                if (saveDrawing()) {
+                    snprintf(autoUploadPath, sizeof(autoUploadPath), "%s", "sdmc:/3ds/aurorachat-v7/drawing.png");
+                    scene = 10;
+                } else {
+                    show_error("couldn't save drawing");
                 }
             }
         }
@@ -1651,6 +1874,9 @@ int main(int argc, char* argv[])
                 if (hidKeysDown() & KEY_B) {
                     scene = 5;
                 }
+                if (hidKeysDown() & KEY_X) {
+                    *(int*)0 = 0;
+                }
             }
         }
 
@@ -1724,22 +1950,24 @@ int main(int argc, char* argv[])
                 }
             }
 
-            if ((keys & KEY_A) && browserCount > 0) {
-                BrowserEntry *entry = &browserEntries[browserSelected];
+            if (((keys & KEY_A) && browserCount > 0) || autoUploadPath[0]) {
+                BrowserEntry *entry = NULL;
 
                 char selectedPath[800];
-                snprintf(selectedPath, sizeof(selectedPath),
-                         "%s%s%s",
-                         browserPath,
-                         strcmp(browserPath, "sdmc:/") ? "/" : "",
-                         entry->name);
-                if (entry->isDir) {
+                if (autoUploadPath[0]) {
+                    snprintf(selectedPath, sizeof(selectedPath), "%s", autoUploadPath);
+                    autoUploadPath[0] = '\0';
+                } else {
+                    entry = &browserEntries[browserSelected];
+                    snprintf(selectedPath, sizeof(selectedPath), "%s%s%s", browserPath, strcmp(browserPath, "sdmc:/") ? "/" : "", entry->name);
+                }
+                if (entry && entry->isDir) {
                     if (strlen(selectedPath) < sizeof(browserPath)) {
                         strcpy(browserPath, selectedPath);
                         loadBrowserDirectory();
                     }
                 } else {
-                    const char *extension = strrchr(entry->name, '.');
+                    const char *extension = strrchr(selectedPath, '.');
                     const char *contentType = NULL;
 
                     if (extension && !strcasecmp(extension, ".png"))
@@ -1939,6 +2167,19 @@ int main(int argc, char* argv[])
             }
         }
 
+        if (scene == 13) {
+            C2D_SceneBegin(bottom);
+            C2D_DrawRectSolid(0, 0, 0, 320, 240, C2D_Color32(255, 255, 255, 255));
+            u32 black = C2D_Color32(0, 0, 0, 255);
+            for (int i = 0; i < drawLineCount; i++) {
+                if (drawLines[i].x0 == drawLines[i].x1 && drawLines[i].y0 == drawLines[i].y1) {
+                    C2D_DrawRectSolid(drawLines[i].x0 - 2, drawLines[i].y0 - 2, 0, 5, 5, black);
+                } else {
+                    C2D_DrawLine(drawLines[i].x0, drawLines[i].y0, black, drawLines[i].x1, drawLines[i].y1, black, 4.0f, 0);
+                }
+            }
+        }
+
         if (motdFrameCounter >= 3600) {
             send(sock, "motd|\n", strlen("motd|\n"), flags);
             motdFrameCounter = 0;
@@ -1956,6 +2197,17 @@ int main(int argc, char* argv[])
 
 	exclusiveModeExit();
     httpcExit();
+    if (bgmload) {
+        cwavStop(&bgm, -1, -1);
+        cwavFileFree(&bgm);
+        bgmload = false;
+    }
+    if (pregnateload) {
+        cwavStop(&veritypregnate, -1, -1);
+        cwavFileFree(&veritypregnate);
+    }
+    ndspExit();
+    romfsExit();
 	gfxExit();
     writeConfig();
     fsExit();
