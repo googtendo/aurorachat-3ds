@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="https://github.com/Unitendo/aurorachat-3ds/blob/main/meta/banner.png" align="center"></img>
+  <img src="https://github.com/googtendo/aurorachat-3ds/blob/main/meta/banner.png" align="center"></img>
   <p align="center">A chatting application for Homebrewed Nintendo consoles</p>
 </div>
 
@@ -14,7 +14,7 @@ Install devkitpro with the 3DS development libraries and make, then execute the 
 Windows:
 ```sh
 pacman -S 3ds-opusfile
-git clone https://github.com/Unitendo/aurorachat-3ds
+git clone https://github.com/googtendo/aurorachat-3ds
 cd aurorachat-3ds
 make
 ```
@@ -22,7 +22,7 @@ make
 Arch Linux or other distros with pacman:
 ```sh
 sudo pacman -S 3ds-opusfile
-git clone https://github.com/Unitendo/aurorachat-3ds
+git clone https://github.com/googtendo/aurorachat-3ds
 cd aurorachat-3ds
 make
 ```
@@ -30,7 +30,7 @@ make
 Other Linux distros without pacman:
 ```sh
 sudo dkp-pacman -S 3ds-opusfile
-git clone https://github.com/Unitendo/aurorachat-3ds
+git clone https://github.com/googtendo/aurorachat-3ds
 cd aurorachat-3ds
 make
 ```
