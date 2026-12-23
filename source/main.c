@@ -82,12 +82,17 @@ int whatformat(const char *filename) {
 
     return 0;
 }
-
-C2D_Image load_png(const char *path, bool valid) {
+typedef struct {
+    u32 *pixels;
+    u32 width, height;
+    u32 texWidth, texHeight;
+} decoded_image;
+//C2D_Image load_png(const char *path, bool *valid) {
+bool decode_png(const char *path, decoded_image *decoded) {
+    decoded->pixels = NULL;
     // stb_image.h currently has numerous issues regarding animated GIFs, we will skip embedding GIFs for now to keep ourselves from crashing.
     int format = whatformat(path);
     if (format == 0 || format == 2) {
-        valid = false;
         goto skip;
     }
 
@@ -95,7 +100,6 @@ C2D_Image load_png(const char *path, bool valid) {
     u32 *rgba_raw = (u32 *)stbi_load(path, &width, &height, &channels, 4);
     if (!rgba_raw) {
         // Image could not be loaded, typically due to the image itself being completely missing.
-        valid = false;
         goto skip;
     }
 
@@ -104,11 +108,11 @@ C2D_Image load_png(const char *path, bool valid) {
 
     float scale = 1.0f;
 
-    if (image_width > 375)
-        scale = 375.0f / image_width;
+    if (image_width > 256)
+        scale = 256.0f / image_width;
 
-    if (image_height * scale > 750)
-        scale = 750.0f / image_height;
+    if (image_height * scale > 512)
+        scale = 512.0f / image_height;
 
     image_width = (int)(width * scale);
     image_height = (int)(height * scale);
@@ -116,13 +120,24 @@ C2D_Image load_png(const char *path, bool valid) {
     if (image_width < 1) image_width = 1;
     if (image_height < 1) image_height = 1;
 
-    C3D_Tex *tex = (C3D_Tex *)malloc(sizeof(C3D_Tex));
-    Tex3DS_SubTexture *subtex = (Tex3DS_SubTexture *)malloc(sizeof(Tex3DS_SubTexture));
+    /*C3D_Tex *tex = (C3D_Tex *)malloc(sizeof(C3D_Tex));
+    Tex3DS_SubTexture *subtex = (Tex3DS_SubTexture *)malloc(sizeof(Tex3DS_SubTexture));*/
 
     u32 tex_width = clamp(next_pow2(image_width), 64, 1024);
     u32 tex_height = clamp(next_pow2(image_height), 64, 1024);
 
-    C3D_TexInit(tex, tex_width, tex_height, GPU_RGBA8);
+    decoded->pixels = malloc(tex_width * tex_height * sizeof(u32));
+    if (!decoded->pixels) {
+        free(rgba_raw);
+        goto skip;
+    }
+    decoded->width = image_width;
+    decoded->height = image_height;
+    decoded->texWidth = tex_width;
+    decoded->texHeight = tex_height;
+    memset(decoded->pixels, 0, tex_width * tex_height * sizeof(u32));
+
+    /*C3D_TexInit(tex, tex_width, tex_height, GPU_RGBA8);
     C3D_TexSetFilter(tex, GPU_LINEAR, GPU_NEAREST);
 
     subtex->width = image_width;
@@ -133,6 +148,7 @@ C2D_Image load_png(const char *path, bool valid) {
     subtex->bottom = 1.0f - ((float)image_height / (float)tex_height);
 
     memset(tex->data, 0, tex_width * tex_height * 4);
+    */
     for (u32 i = 0; i < image_height; i++) {
         for (u32 j = 0; j < image_width; j++) {
             u32 src_x = j * width / image_width;
@@ -140,19 +156,23 @@ C2D_Image load_png(const char *path, bool valid) {
             u32 src_idx = src_y * width + src_x;
             u32 abgr_px = rgba_to_abgr(rgba_raw[src_idx]);
             u32 dst_offset = ((((i >> 3) * (tex_width >> 3) + (j >> 3)) << 6) + ((j & 1) | ((i & 1) << 1) | ((j & 2) << 1) | ((i & 2) << 2) | ((j & 4) << 2) | ((i & 4) << 3)));
-            ((u32 *)tex->data)[dst_offset] = abgr_px;
+            //((u32 *)tex->data)[dst_offset] = abgr_px;
+            decoded->pixels[dst_offset] = abgr_px;
         }
     }
 
     free(rgba_raw);
-
+    return true;
+    /*
     C2D_Image image;
     image.tex = tex;
     image.subtex = subtex;
-    valid = true;
+    *valid = true;
     return image;
+    */
 
     skip:
+        return false;
 }
 
 /*
@@ -172,11 +192,16 @@ int cGET(const char *url, const char *filename) {
     if (!curl) return -1;
 
     FILE *file = fopen(filename, "wb");
-    if (!file) return -1;
+    if (!file) {
+        curl_easy_cleanup(curl);
+        return -1;
+    }
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0");
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 
     CURLcode res = curl_easy_perform(curl);
@@ -211,10 +236,26 @@ typedef struct {
     char platform[10];
     C2D_Image image;
     bool hasImage;
+    u32 id;
 } MessageHistory;
 
 MessageHistory history[800];
 int msgCount = 0;
+
+#define EMBED_QUEUE_MAX 8
+typedef struct{
+    char url[512];
+    u32 messageID;
+    int result;
+    decoded_image decoded;
+} embedJob;
+static embedJob queue[EMBED_QUEUE_MAX];
+static embedJob activeEmbed;
+
+static int embedQueue = 0;
+static int queueCount = 0;
+static Thread embedT = NULL;
+static u32 nMessageID = 1;
 
 void remove_message(int index) {
     if (index < 0 || index >= msgCount) return;
@@ -241,7 +282,117 @@ void append_message(char* username, char* message, C2D_Image *image) {
         history[msgCount].hasImage = false;
     }
 
+    history[msgCount].id = nMessageID++;
     msgCount += 1;
+}
+
+void queueEmbed(const char *url, u32 messageID) {
+    if (queueCount >= EMBED_QUEUE_MAX)
+        return;
+    int slot = (embedQueue + queueCount) % EMBED_QUEUE_MAX;
+    snprintf(queue[slot].url, sizeof(queue[slot].url), "%s", url);
+    queue[slot].messageID = messageID;
+    queueCount++;
+}
+void download(void *arg) {
+    embedJob * job = (embedJob *)arg;
+    job->decoded = (decoded_image){0};
+    job->result = -5;
+    int downloadResult = cGET(job->url, "sdmc:/3ds/aurorachat-v7/image.png");
+    job->result = -6;
+
+    if (downloadResult != 0) {
+        job->result = -1;
+        return;
+    }
+    if (!decode_png("sdmc:/3ds/aurorachat-v7/image.png", &job->decoded)) {
+        job->result = -2;
+        return;
+    }
+    if (!job->decoded.pixels) {
+        job->result = -4;
+        return;
+    }
+    if (!job->decoded.texWidth || !job->decoded.texHeight) {
+        job->result = -3;
+        return;
+    }
+    job->result = 0;
+}
+
+void update(void) {
+    if (embedT) {
+        if (threadJoin(embedT, 0) == 0) {
+            threadFree(embedT);
+            embedT = NULL;
+            if (activeEmbed.result != 0) {
+                char error[80];
+                snprintf(error, sizeof(error), "embed worker result: %d",
+                         activeEmbed.result);
+                show_error(error);
+            }
+            if (activeEmbed.result == 0) {
+                for (int i = 0; i < msgCount; i++) {
+                    if (history[i].id == activeEmbed.messageID) {
+                        u32 texWidth = activeEmbed.decoded.texWidth;
+                        u32 texHeight = activeEmbed.decoded.texHeight;
+                        if (!activeEmbed.decoded.pixels || !texWidth || !texHeight) {
+                            char error[100];
+                            snprintf(error, sizeof(error), "image: %p, %lu x %lu",
+                                (void *)activeEmbed.decoded.pixels,
+                                (unsigned long)texWidth,
+                            (unsigned long)texHeight);
+                            show_error(error);
+                            break;
+                        }
+                        C3D_Tex *tex = malloc(sizeof(C3D_Tex));
+                        Tex3DS_SubTexture *subtex = malloc(sizeof(Tex3DS_SubTexture));
+                        if (!tex || !subtex) {
+                            show_error("embed memory allocation failed");
+                            free(tex);
+                            free(subtex);
+                            break;
+                        }
+                        if (!C3D_TexInit(tex, texWidth, texHeight, GPU_RGBA8)) {
+                            char error[100];
+                            snprintf(error, sizeof(error), "texture failed: %lu x %lu",
+                                (unsigned long)activeEmbed.decoded.texWidth,
+                                (unsigned long)activeEmbed.decoded.texHeight);
+                            show_error(error);
+                            free(tex);
+                            free(subtex);
+                            break;
+                        }
+                        C3D_TexSetFilter(tex, GPU_LINEAR, GPU_NEAREST);
+                        memcpy(tex->data, activeEmbed.decoded.pixels, texWidth * texHeight * sizeof(u32));
+                        C3D_TexFlush(tex);
+                        subtex->width = activeEmbed.decoded.width;
+                        subtex->height = activeEmbed.decoded.height;
+                        subtex->left = 0.0f;
+                        subtex->top = 1.0f;
+                        subtex->right = (float)subtex->width / (float)activeEmbed.decoded.texWidth;
+                        subtex->bottom = 1.0f - ((float)subtex->height / (float)activeEmbed.decoded.texHeight);
+                        C2D_Image downloaded;
+                        downloaded.tex = tex;
+                        downloaded.subtex = subtex;
+                        history[i].image = downloaded;
+                        history[i].hasImage = true;
+                        break;
+                    }
+                }
+            }
+            free(activeEmbed.decoded.pixels);
+            activeEmbed.decoded.pixels = NULL;
+        }
+    }
+    if (!embedT && queueCount > 0) {
+        activeEmbed = queue[embedQueue];
+        embedT = threadCreate(download, &activeEmbed, 0x100000, 0x32, -2, false);
+        if (embedT) {
+            embedQueue = (embedQueue + 1) % EMBED_QUEUE_MAX;
+            queueCount--;
+        }
+    }
 }
 
 int scene = 2;
@@ -293,8 +444,11 @@ static char browserPath[512] = "sdmc:/";
 
 static char autoUploadPath[800] = {0};
 
+static bool blue = false;
+
 typedef struct {
     u16 x0, y0, x1, y1;
+    bool blu;
 } DrawLine;
 
 static DrawLine drawLines[2048];
@@ -363,7 +517,7 @@ int saveDrawing(void) {
                             int offset = (py * 320 + px) * 3;
                             pixels[offset] = 0;
                             pixels[offset + 1] = 0;
-                            pixels[offset + 2] = 0;
+                            pixels[offset + 2] = drawLines[i].blu ? 255 : 0;
                         }
                     }
                 }
@@ -485,6 +639,112 @@ void pregnate() {
             verityknowing = true;
         } else if (bgmload) {
             cwavPlay(&bgm, 0, -1);
+        }
+    }
+}
+
+void markdown(char *text, float x, float y, float scale, u32 color) {
+    char part[500];
+    int j = 0;
+
+    bool bold = false;
+    bool italic = false;
+    C3D_Mtx saved;
+    float startX = x;
+    float lineHeight = 30.0f * scale;
+
+    for (int i = 0; ; i++) {
+        int marker = 0;
+        if (text[i] == '*') {
+            while (text[i + marker] == '*' && marker < 3)
+                marker++;
+            bool matched = (marker == 1 && italic) || (marker == 2 && bold) || (marker ==3 && bold && italic);
+            for (int k = i + marker; text[k]; ) {
+                if (text[k] != '*') {
+                    k++;
+                    continue;
+                }
+                int closing = 0;
+                while (text[k + closing] == '*' && closing < 3)
+                    closing++;
+                if (closing == marker) {
+                    matched = true;
+                    break;
+                }
+                k += closing;
+            }
+            if (!matched)
+                marker = 0;
+        }
+        if (text[i] == '\0' || (text[i] == '*' && marker > 0)) {
+            part[j] = '\0';
+            int p = 0;
+            while (part[p]) {
+                if (part[p] == '\n') {
+                    x = startX;
+                    y += lineHeight;
+                    p++;
+                    continue;
+                }
+                int start = p;
+                bool spaces = part[p] == ' ';
+                if (spaces) {
+                    while (part[p] == ' ')
+                        p++;
+                } else {
+                    while (part[p] && part[p] != ' ' && part[p] != '\n')
+                        p++;
+                }
+                int len = p - start;
+                if (!len)
+                    continue;
+                char word[500];
+                memcpy(word, part + start, len);
+                word[len] = '\0';
+                C2D_TextBufClear(sbuffer);
+                C2D_TextParse(&stext, sbuffer, word);
+                C2D_TextOptimize(&stext);
+                float width;
+                C2D_TextGetDimensions(&stext, scale, scale, &width, NULL);
+                if (!spaces && x > startX && x + width > 395.0f) {
+                    x = startX;
+                    y += lineHeight;
+                }
+                if (!spaces) {
+                    if (italic) {
+                        C2D_ViewSave(&saved);
+                        C2D_ViewTranslate(x, y);
+                        C2D_ViewShear(-0.25f, 0.0f);
+                        C2D_ViewTranslate(-x, -y);
+                    }
+                    C2D_DrawText(&stext, C2D_WithColor,
+                                x, y, 0, scale, scale, color);
+                    if (bold) {
+                        C2D_DrawText(&stext, C2D_WithColor,
+                                    x + 0.5f, y, 0, scale, scale, color);
+                    }
+                    if (italic) {
+                        C2D_Flush();
+                        C2D_ViewRestore(&saved);
+                    }
+                }
+                x += width;
+            }
+            if (italic)
+                x += 2.0f * scale;
+            j = 0;
+            if (text[i] == '\0') break;
+            if (marker == 1)
+                italic = !italic;
+            else if (marker == 2)
+                bold = !bold;
+            else if (marker == 3) {
+                bold = !bold;
+                italic = !italic;
+            }
+            i += marker - 1;
+        } else {
+            part[j++] = text[i];
         }
     }
 }
@@ -718,7 +978,7 @@ int main(int argc, char* argv[])
     }
     if (loadAudio(&veritypregnate, "romfs:/pregnate.cwav") == 0) {
             pregnateload = true;
-        } 
+        }
     C2D_Prepare();
     C3D_RenderTarget* top = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
 	C3D_RenderTarget* bottom = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
@@ -812,9 +1072,7 @@ int main(int argc, char* argv[])
 
     append_room("general");
     append_room("bots");
-
-    C2D_Image image;
-    bool imagevalid = false;
+    append_room("markdown testing");
 
 	// Main loop
 	while (aptMainLoop())
@@ -901,16 +1159,8 @@ int main(int argc, char* argv[])
             decode(param1, param1, strlen(param1) + 1);
             decode(param2, param2, strlen(param2) + 1);
             if (strstr(param2, "/embeds/") != NULL) {
-                cGET(param2, "/3ds/aurorachat-v7/image.png");
-                bool isvalid = true;
-                image = load_png("/3ds/aurorachat-v7/image.png", isvalid);
-                if (isvalid == true) {
-                    imagevalid = true;
-                    append_message(param1, param2, &image);
-                } else {
-                    imagevalid = false;
-                    append_message(param1, param2, NULL);
-                }
+                append_message(param1, param2, NULL);
+                queueEmbed(param2, history[msgCount - 1].id);
             } else {
                 append_message(param1, param2, NULL);
             }
@@ -978,7 +1228,14 @@ int main(int argc, char* argv[])
 
         if (!strcmp(cmd, "ok")) {
             errcde = 1;
-            if (loggingIn) {
+            if (registering) {
+                char sender[200];
+                registering = false;
+                loggingIn = true;
+                sprintf(sender, "login|%s|%s|\njoin|general|\nhistory|1000|\nmotd|\n", username, password);
+                send(sock, sender, strlen(sender), flags);
+            }
+            else if (loggingIn) {
                 loggingIn = false;
                 exclusiveModeEnter();
                 scene = 5;
@@ -1061,6 +1318,7 @@ int main(int argc, char* argv[])
         bufferlen = remaining;
 
         skip_recv:
+        update();
 
         if (die == true) {
             break;
@@ -1226,7 +1484,8 @@ int main(int argc, char* argv[])
                 if (selbtn == 3) {
                     char sender[200];
                     strcpy(roomname, "general");
-                    sprintf(sender, "register|%s|%s|\nlogin|%s|%s|\njoin|general|\nhistory|1000|\nmotd\n", username, password, username, password);
+                    sprintf(sender, "register|%s|%s|\n", username, password);
+                    //\nlogin|%s|%s|\njoin|general|\nhistory|1000|\nmotd\n
 			        send(sock, sender, strlen(sender), flags);
                     registering = true;
                     writeConfig();
@@ -1235,9 +1494,13 @@ int main(int argc, char* argv[])
         }
 
         if (scene == 13) {
-            if (hidKeysDown() & KEY_B) {
+            if (hidKeysUp() & KEY_B) {
                 scene = 1;
                 drawLastX = -1;
+                hidScanInput();
+            }
+            if (hidKeysDown() & KEY_X) {
+                blue = !blue;
             }
             if (hidKeysHeld() & KEY_TOUCH) {
                 touchPosition pos;
@@ -1245,13 +1508,13 @@ int main(int argc, char* argv[])
                 if (drawLastX < 0) {
                     if (drawLineCount < 2048) {
                         drawLines[drawLineCount] = (DrawLine) {
-                            pos.px, pos.py, pos.px, pos.py
+                            pos.px, pos.py, pos.px, pos.py, blue
                         };
                         drawLineCount++;
                     }
                 } else if ((drawLastX != pos.px || drawLastY != pos.py) && drawLineCount < 2048) {
                     drawLines[drawLineCount] = (DrawLine) {
-                        drawLastX, drawLastY, pos.px, pos.py
+                        drawLastX, drawLastY, pos.px, pos.py, blue
                     };
                     drawLineCount++;
                 }
@@ -1419,6 +1682,7 @@ int main(int argc, char* argv[])
             C2D_SceneBegin(bottom);
 
             if (!rulesload) {
+                DrawText("loading", 5, 40, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
             } else if (!rules[0]) {
                 DrawText("server has no rules", 5, 40, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
             } else {
@@ -1446,7 +1710,7 @@ int main(int argc, char* argv[])
             }
         }
 
-        if (scene == 1) {
+        if (scene == 1 || scene == 13) {
             C2D_SceneBegin(top);
             float y = chatscroll;
             char totalmessage[500];
@@ -1473,7 +1737,7 @@ int main(int argc, char* argv[])
                 }
 
                 if (y + lineH >= 0 && y <= 240) {
-                    DrawText(totalmessage, 5, y, 0, 0.5, 0.5, themes[currentTheme].textcolor, true);
+                    markdown(totalmessage, 5, y, 0.5, themes[currentTheme].textcolor);
                     if (history[i].hasImage == true)
                         C2D_DrawImageAt(history[i].image, 50, y + lineH - history[i].image.subtex->height * 0.4f, 0, NULL, 0.4f, 0.4f);
                 }
@@ -1492,21 +1756,23 @@ int main(int argc, char* argv[])
                 DrawText(serverinfo, 5, 0, 0, 0.7, 0.7, themes[currentTheme].textcolor, true);
 
             C2D_SceneBegin(bottom);
-            DrawText(": Send message\n: Scroll chat\n: Return to room selection",
-                     5, 5, 0, 0.5, 0.5,
-                     themes[currentTheme].textcolor, true);
+            if (scene == 1) {
+                DrawText(": Send message\n: Scroll chat\n: Return to room selection",
+                    5, 5, 0, 0.5, 0.5,
+                    themes[currentTheme].textcolor, true);
 
-            if (hidKeysUp() & KEY_B) {
+                if (hidKeysUp() & KEY_B) {
                 scene = 7;
                 selbtn = 1;
                 friendstatus(NULL);
-            }
+                }
 
-            if (hidKeysHeld() & KEY_UP) {
-                chatscroll += 3;
-            }
-            if (hidKeysHeld() & KEY_DOWN) {
-                chatscroll -= 3;
+                if (hidKeysHeld() & KEY_UP) {
+                    chatscroll += 3;
+                }
+                if (hidKeysHeld() & KEY_DOWN) {
+                    chatscroll -= 3;
+                }
             }
         }
 
@@ -2004,7 +2270,7 @@ int main(int argc, char* argv[])
 
                                     const char *login = username[0]
                                     ? username : autologin_username;
-                                    const char *passwd = password[0]
+                                    const char *passwd = username[0]
                                     ? password : autologin_password;
 
                                     char encodedLogin[96];
@@ -2172,10 +2438,11 @@ int main(int argc, char* argv[])
             C2D_DrawRectSolid(0, 0, 0, 320, 240, C2D_Color32(255, 255, 255, 255));
             u32 black = C2D_Color32(0, 0, 0, 255);
             for (int i = 0; i < drawLineCount; i++) {
+                u32 colour = drawLines[i].blu ? C2D_Color32(0, 0, 255, 255) : black;
                 if (drawLines[i].x0 == drawLines[i].x1 && drawLines[i].y0 == drawLines[i].y1) {
-                    C2D_DrawRectSolid(drawLines[i].x0 - 2, drawLines[i].y0 - 2, 0, 5, 5, black);
+                    C2D_DrawRectSolid(drawLines[i].x0 - 2, drawLines[i].y0 - 2, 0, 5, 5, colour);
                 } else {
-                    C2D_DrawLine(drawLines[i].x0, drawLines[i].y0, black, drawLines[i].x1, drawLines[i].y1, black, 4.0f, 0);
+                    C2D_DrawLine(drawLines[i].x0, drawLines[i].y0, colour, drawLines[i].x1, drawLines[i].y1, colour, 4.0f, 0);
                 }
             }
         }
@@ -2194,6 +2461,12 @@ int main(int argc, char* argv[])
 
         C3D_FrameEnd(0);
 	}
+    if (embedT) {
+        threadJoin(embedT, U64_MAX);
+        threadFree(embedT);
+        embedT = NULL;
+    }
+    curl_global_cleanup();
 
 	exclusiveModeExit();
     httpcExit();
