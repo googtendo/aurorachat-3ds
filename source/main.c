@@ -1072,7 +1072,6 @@ int main(int argc, char* argv[])
 
     append_room("general");
     append_room("bots");
-    append_room("markdown testing");
 
 	// Main loop
 	while (aptMainLoop())
@@ -2159,8 +2158,8 @@ int main(int argc, char* argv[])
             C2D_DrawRectSolid(0, 250 - menuscroll, 0, 500, 50, btncolor(5));
 
             DrawText("Information", 155, 15 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-            DrawText("Client Version: v7.3", 5, 65 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
-            DrawText("Publish Date: TBD", 5, 115 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Client Version: v7.4", 5, 65 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
+            DrawText("Publish Date: 23/12/2026", 5, 115 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Originally Developed by Virtualle + Startendo", 5, 165 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Forked by googtendo", 5, 215 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
             DrawText("Server Protocol: v7", 5, 265 - menuscroll, 0, 0.6, 0.6, themes[currentTheme].textcolorinvert, true);
