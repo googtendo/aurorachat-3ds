@@ -777,12 +777,12 @@ void readConfig() {
     buf[n] = '\0';
     fclose(f);
 
-    char *param1 = strtok(buf, "|");
-    char *param2 = strtok(NULL, "|");
-    char *param3 = strtok(NULL, "|");
-    char *param4 = strtok(NULL, "|");
-    char *param5 = strtok(NULL, "|");
-    char *param6 = strtok(NULL, "|");
+    char *param1 = strtok(buf, "|\r\n");
+    char *param2 = strtok(NULL, "|\r\n");
+    char *param3 = strtok(NULL, "|\r\n");
+    char *param4 = strtok(NULL, "|\r\n");
+    char *param5 = strtok(NULL, "|\r\n");
+    char *param6 = strtok(NULL, "|\r\n");
 
     if (!param1 && !param2 && !param3 && !param4) {
         show_error("There was an error trying to read your saved data.\nPlease log in, change your theme, or toggle autologin to update your settings file.");
@@ -806,6 +806,10 @@ void readConfig() {
 
     if (param6 != NULL && param6[0] != '\0')
         snprintf(serverPort, sizeof(serverPort), "%s", param6);
+    if (!serverIP[0])
+        snprintf(serverIP, sizeof(serverIP), "%s", DEFAULT_IP);
+    if (!serverPort[0])
+        snprintf(serverPort, sizeof(serverPort), "%s", DEFAULT_PORT);
 
     fclose(f);
 
